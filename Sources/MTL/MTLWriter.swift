@@ -178,7 +178,7 @@ public actor MTLWriter {
         if !text.isEmpty {
             write(text, indent: indent)
         }
-        buffer.append("\n")
+        buffer.append(MTLWriter.lineFeed)
         atLineStart = true
     }
 
@@ -203,7 +203,7 @@ public actor MTLWriter {
     /// await writer.write("Line 4")  // Will NOT be indented
     /// ```
     public func newLine(indent: Bool = true) {
-        buffer.append("\n")
+        buffer.append(MTLWriter.lineFeed)
         atLineStart = indent
     }
 
@@ -233,6 +233,25 @@ public actor MTLWriter {
     public func getContent() -> String {
         return buffer
     }
+
+    /// Returns the line that the buffer ends in.
+    ///
+    /// The line is the text after the last line feed of the buffer, or the whole buffer
+    /// if it holds no line feed. A carriage return followed by a line feed is a single
+    /// character that is not a line feed, as everywhere in `String`. The search for the
+    /// line feed starts at the end of the buffer and stops at the first one it finds.
+    ///
+    /// - Returns: The text of the line.
+    func currentLine() -> String {
+        guard let lineBreak = buffer.lastIndex(of: MTLWriter.lineFeed) else { return buffer }
+        return String(buffer[buffer.index(after: lineBreak)...])
+    }
+
+    /// The character that ends a line of the buffer.
+    static let lineFeed: Character = "\n"
+
+    /// The character that forms a single character with a line feed that follows it.
+    static let carriageReturn: Character = "\r"
 
     /// Replaces the whole buffer with the given text.
     ///

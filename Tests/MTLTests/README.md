@@ -26,6 +26,8 @@ swift test
 - `MTLGeneratorTests.swift`: the generation engine and strategies
 - `MTLIntegrationTests.swift`: end-to-end generation from parsed and constructed modules
 - `MTLIndentationTests.swift`: indentation handling
+- `MTLExpressionResultIndentationTests.swift`: the exact text of multi-line expression results, indented like the line they start on
+- `Generation/MTLWriteCostTests.swift`: generated text read while writing, bounded by the output; timings with `MTL_WRITE_COST_TIMING`
 - `MTLProtectedAreaTests.swift`: protected area handling
 - `MTLLetTypeMismatchTests.swift`: `let` values that do not conform to the declared type, as type errors by default or as skipped blocks with a warning
 - `MTLResourceServicesTests.swift`: text resources read from root directories, path validation, and the `resourceText` and `resourceExists` services

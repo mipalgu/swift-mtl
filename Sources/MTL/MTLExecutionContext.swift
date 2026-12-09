@@ -150,6 +150,13 @@ public final class MTLExecutionContext: Sendable {
     /// Whether emit blocks are currently being rendered.
     private var isRenderingDeferred = false
 
+    /// The amount of generated text read to place text in the output.
+    ///
+    /// Counts the UTF-8 code units of generated output that were read to find the line a
+    /// result continues, to fetch the generated text, and to put emitted blocks in place,
+    /// so that this work can be compared with the size of the output.
+    private(set) var outputScanLength = 0
+
     // MARK: Protected Areas
 
     /// Manager for protected area content preservation.
@@ -689,6 +696,34 @@ public final class MTLExecutionContext: Sendable {
         return absorbsNextLineBreak
     }
 
+    /// Adds to the amount of generated text read to place text in the output.
+    ///
+    /// - Parameter length: The number of UTF-8 code units of generated output that were read.
+    func noteOutputScan(_ length: Int) {
+        outputScanLength += length
+    }
+
+    /// Returns the line of the current output that the next text continues.
+    ///
+    /// The line is the text after the last line feed of the text that the current writer
+    /// holds. While no emit block is pending in the enclosing file or main output, only that
+    /// line is read. While an emit block is pending in the enclosing file or main output, the
+    /// line is taken from ``getGeneratedText()``, exactly as that method returns it.
+    ///
+    /// - Returns: The text of the line that the current output ends in.
+    func currentOutputLine() async -> String {
+        guard let state = deferredStates.last, !state.emits.isEmpty else {
+            guard let writer = writerStack.last else { return "" }
+            let line = await writer.currentLine()
+            noteOutputScan(line.utf8.count)
+            return line
+        }
+        let generated = await getGeneratedText()
+        let start = generated.lastIndex(of: MTLWriter.lineFeed).map { generated.index(after: $0) }
+            ?? generated.startIndex
+        return String(generated[start...])
+    }
+
     /// Whether the current output has text on its last line.
     var isMidLine: Bool {
         get async {
@@ -891,35 +926,38 @@ public final class MTLExecutionContext: Sendable {
     private func resolveDeferredBlocks(in content: String, state: MTLDeferredState) async throws
         -> (String, [MTLEmittedRegion])
     {
-        var output = ""
+        let output = MTLScannedOutput()
+        defer { outputScanLength += output.scannedLength }
         var regions: [MTLEmittedRegion] = []
         var remainder = Substring(content)
         while let open = remainder.firstIndex(of: MTLDeferredBlockNames.placeholderOpen) {
-            output += remainder[..<open]
+            output.append(remainder[..<open])
             let afterOpen = remainder.index(after: open)
+            let closeIndex = remainder[afterOpen...].firstIndex(of: MTLDeferredBlockNames.placeholderClose)
+            outputScanLength += remainder[afterOpen..<(closeIndex ?? remainder.endIndex)].utf8.count
             guard
-                let close = remainder[afterOpen...].firstIndex(
-                    of: MTLDeferredBlockNames.placeholderClose),
+                let close = closeIndex,
                 let identifier = Int(remainder[afterOpen..<close]),
                 let emit = state.emits[identifier]
             else {
-                output.append(remainder[open])
+                output.append(String(remainder[open]))
                 remainder = remainder[afterOpen...]
                 continue
             }
-            let lineIndent = Self.leadingWhitespace(ofLineEndingAt: output)
+            let lineIndent = output.leadingWhitespaceOfLastLine()
             let rendered = try await render(emit, state: state, indentation: lineIndent)
-            let firstLine = output.reduce(0) { $0 + ($1 == "\n" ? 1 : 0) }
+            let firstLine = output.lineFeedCount
+            outputScanLength += rendered.utf8.count
             var lineCount = rendered.isEmpty ? 0 : rendered.split(
-                separator: "\n", omittingEmptySubsequences: false).count
+                separator: MTLWriter.lineFeed, omittingEmptySubsequences: false).count
             if rendered.hasSuffix("\n") { lineCount -= 1 }
             regions.append(
                 MTLEmittedRegion(name: emit.setName, firstLine: firstLine, lineCount: lineCount))
-            output += rendered
+            output.append(rendered)
             remainder = remainder[remainder.index(after: close)...]
         }
-        output += remainder
-        return (output, regions)
+        output.append(remainder)
+        return (output.text, regions)
     }
 
     /// Renders one emit block for every element of its set.
@@ -989,11 +1027,20 @@ public final class MTLExecutionContext: Sendable {
         return output
     }
 
-    /// The leading whitespace of the line that the given text ends in.
-    private static func leadingWhitespace(ofLineEndingAt text: String) -> String {
-        let start = text.lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
-        let line = text[start...]
-        return String(line.prefix(while: { $0 == " " || $0 == "\t" }))
+    /// Counts the line feeds that a text adds when it is appended to another.
+    ///
+    /// A line feed that directly follows a carriage return at the end of the other text
+    /// joins it as one character and is not counted, as in `String`. Only the appended
+    /// text and the last character of the other text are read.
+    ///
+    /// - Parameters:
+    ///   - text: The text to append.
+    ///   - output: The text that it is appended to.
+    /// - Returns: The number of line feed characters that the text adds.
+    nonisolated static func lineFeeds(in text: some StringProtocol, appendedTo output: String) -> Int {
+        var count = text.reduce(0) { $0 + ($1 == MTLWriter.lineFeed ? 1 : 0) }
+        if output.last == MTLWriter.carriageReturn, text.first == MTLWriter.lineFeed { count -= 1 }
+        return count
     }
 
     /// Indents the lines that follow a newline within rendered text.
@@ -1003,9 +1050,9 @@ public final class MTLExecutionContext: Sendable {
         let characters = Array(text)
         for (index, character) in characters.enumerated() {
             result.append(character)
-            if character == "\n" {
+            if character == MTLWriter.lineFeed {
                 let isLast = index == characters.count - 1
-                if isLast || characters[index + 1] != "\n" { result += indentation }
+                if isLast || characters[index + 1] != MTLWriter.lineFeed { result += indentation }
             }
         }
         return result
@@ -1154,6 +1201,7 @@ public final class MTLExecutionContext: Sendable {
             return ""
         }
         let content = await currentWriter.getContent()
+        noteOutputScan(content.utf8.count)
         if let state = deferredStates.last, !state.emits.isEmpty,
             let (resolved, _) = try? await resolveDeferredBlocks(in: content, state: state)
         {
@@ -1179,5 +1227,71 @@ public final class MTLExecutionContext: Sendable {
         summary += "  Trace links: \(traceLinks.count)\n"
         summary += "  Registered models: \(models.count)\n"
         return summary
+    }
+}
+
+// MARK: - Scanned Output
+
+/// Text assembled from generated output that counts every character read from it.
+///
+/// Emit blocks are put in place by appending the generated text between them and their
+/// rendered text to an instance of this type. Every way of reading the assembled text,
+/// including iterating over its characters, adds the UTF-8 code units it reads to
+/// ``scannedLength``, so that the work of reading it can be compared with its size.
+final class MTLScannedOutput: Sequence {
+
+    /// The text assembled so far.
+    private(set) var text = ""
+
+    /// The number of line feed characters in ``text``.
+    private(set) var lineFeedCount = 0
+
+    /// The number of UTF-8 code units read from the appended and assembled text.
+    private(set) var scannedLength = 0
+
+    /// Appends text, counting its line feeds as part of the assembled text.
+    ///
+    /// - Parameter piece: The text to append; all of it is read.
+    func append(_ piece: some StringProtocol) {
+        scannedLength += piece.utf8.count
+        lineFeedCount += MTLExecutionContext.lineFeeds(in: piece, appendedTo: text)
+        text += piece
+    }
+
+    /// Returns the leading spaces and tabs of the line that the assembled text ends in.
+    ///
+    /// The line is read from the end of the text back to its last line feed.
+    ///
+    /// - Returns: The spaces and tabs that start the last line.
+    func leadingWhitespaceOfLastLine() -> String {
+        let start = text.lastIndex(of: MTLWriter.lineFeed).map { text.index(after: $0) } ?? text.startIndex
+        let line = text[start...]
+        scannedLength += line.utf8.count
+        return String(line.prefix(while: { $0 == " " || $0 == "\t" }))
+    }
+
+    /// Returns an iterator over the characters of the assembled text that counts them as read.
+    ///
+    /// - Returns: The iterator.
+    func makeIterator() -> Iterator {
+        Iterator(output: self, characters: text.makeIterator())
+    }
+
+    /// An iterator over the characters of assembled text that counts each character it returns.
+    struct Iterator: IteratorProtocol {
+        /// The text whose ``MTLScannedOutput/scannedLength`` the iterator adds to.
+        let output: MTLScannedOutput
+
+        /// The iterator over the characters of the text.
+        var characters: String.Iterator
+
+        /// Returns the next character and counts its UTF-8 code units as read.
+        ///
+        /// - Returns: The next character, or `nil` at the end of the text.
+        mutating func next() -> Character? {
+            guard let character = characters.next() else { return nil }
+            output.scannedLength += character.utf8.count
+            return character
+        }
     }
 }

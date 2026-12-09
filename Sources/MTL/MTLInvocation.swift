@@ -615,18 +615,17 @@ extension MTLExecutionContext {
             return
         }
 
-        let generated = await getGeneratedText()
-        let currentLine = generated.split(separator: "\n", omittingEmptySubsequences: false).last ?? ""
+        let currentLine = await currentOutputLine()
         let indentation = String(currentLine.prefix(while: { $0 == " " || $0 == "\t" }))
         guard !indentation.isEmpty else {
             await write(text)
             return
         }
 
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let lines = text.split(separator: MTLWriter.lineFeed, omittingEmptySubsequences: false)
         let indented = lines.enumerated().map { index, line in
             index == 0 || line.isEmpty ? String(line) : indentation + line
         }
-        await write(indented.joined(separator: "\n"))
+        await write(indented.joined(separator: String(MTLWriter.lineFeed)))
     }
 }
