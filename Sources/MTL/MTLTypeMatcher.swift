@@ -93,16 +93,63 @@ enum MTLTypeMatcher {
     static func distance(
         of value: (any EcoreValue)?, to declaredType: String, collectionParameters: MTLCollectionParameters
     ) -> Int? {
+        distance(of: value, to: declaredType, collectionParameters: collectionParameters, descriptor: nil)
+    }
+
+    /// Resolves a declaration once, including the element type of an empty collection.
+    ///
+    /// - Parameters:
+    ///   - value: The argument or initial value.
+    ///   - declaredType: The complete type name in the declaration.
+    ///   - collectionParameters: The collection matching rules.
+    ///   - bindings: The classifier environment shared with AQL, if supplied.
+    /// - Returns: The match distance, or `nil` for a value of another type.
+    /// - Throws: A type error for a missing or ambiguous declaration.
+    static func distance(
+        of value: (any EcoreValue)?, to declaredType: String,
+        collectionParameters: MTLCollectionParameters, bindings: AQLTypeBindings?
+    ) throws -> Int? {
+        guard let bindings else {
+            return distance(of: value, to: declaredType, collectionParameters: collectionParameters)
+        }
+        var name = declaredType
+        while let head = collectionHead(of: name) {
+            let collection = try bindings.resolve(head)
+            guard collection.classifierID == nil, MTLSyntax.collectionTypeNames.contains(collection.typeName) else {
+                throw MTLExecutionError.typeError("Invalid collection type '\(name)'")
+            }
+            guard let element = elementType(of: name) else {
+                return distance(of: value, to: declaredType, collectionParameters: collectionParameters)
+            }
+            name = element
+        }
+        let descriptor = try bindings.resolve(primitiveAliases[name] ?? name)
+        return distance(of: value, to: declaredType, collectionParameters: collectionParameters, descriptor: descriptor)
+    }
+
+    /// Applies the collection policy, retaining the resolved scalar type at every nesting level.
+    ///
+    /// - Parameters:
+    ///   - value: The value to check.
+    ///   - declaredType: The original declaration.
+    ///   - collectionParameters: The collection matching rules.
+    ///   - descriptor: The innermost type selected by AQL when bindings are present.
+    /// - Returns: The distance, or `nil` for a mismatch.
+    private static func distance(
+        of value: (any EcoreValue)?, to declaredType: String,
+        collectionParameters: MTLCollectionParameters, descriptor: AQLTypeDescriptor?
+    ) -> Int? {
         let type = simpleName(of: declaredType)
         switch collectionParameters {
         case .conforming:
-            return distance(of: value, toSimpleType: type, acceptingSingleton: true)
+            return distance(of: value, toSimpleType: type, acceptingSingleton: true, descriptor: descriptor)
         case .exact:
-            if type != MTLSyntax.anyType, let value, let head = collectionHead(of: type) {
+            if type != MTLSyntax.anyType, let value, let head = collectionHead(of: type),
+               descriptor?.classifierID == nil || type.contains("(") {
                 guard MTLSyntax.collectionTypeNames.contains(head) else { return nil }
                 return value is EcoreValueArray ? collectionDistance : nil
             }
-            return distance(of: value, toSimpleType: type, acceptingSingleton: false)
+            return distance(of: value, toSimpleType: type, acceptingSingleton: false, descriptor: descriptor)
         }
     }
 
@@ -112,18 +159,24 @@ enum MTLTypeMatcher {
     ///   - value: The runtime value; `nil` stands for null, which matches every type.
     ///   - type: The type, with its package qualification removed.
     ///   - acceptingSingleton: Whether a single model object may stand for a collection of itself.
+    ///   - descriptor: The resolved scalar type when bindings are present.
     /// - Returns: The distance, or `nil` if the value does not conform.
     private static func distance(
-        of value: (any EcoreValue)?, toSimpleType type: String, acceptingSingleton: Bool
+        of value: (any EcoreValue)?, toSimpleType type: String, acceptingSingleton: Bool, descriptor: AQLTypeDescriptor?
     ) -> Int? {
+        guard let value else { return unspecificDistance }
+        if let id = descriptor?.classifierID, !type.contains("(") {
+            guard let object = value as? any EObject else { return nil }
+            if object.eClass.id == id { return 0 }
+            return (object.eClass as? EClass)?.allSuperTypes.firstIndex { $0.id == id }.map { $0 + 1 }
+        }
         if type == MTLSyntax.anyType { return unspecificDistance }
-        guard let value = value else { return unspecificDistance }
 
         if let head = collectionHead(of: type) {
             guard MTLSyntax.collectionTypeNames.contains(head) else { return nil }
             return distance(
                 ofCollection: value, elementType: elementType(of: type).map(simpleName(of:)),
-                acceptingSingleton: acceptingSingleton)
+                acceptingSingleton: acceptingSingleton, descriptor: descriptor)
         }
 
         let canonical = primitiveAliases[type] ?? type
@@ -133,6 +186,10 @@ enum MTLTypeMatcher {
             return canonical == "Real" && actual == "Int" ? 1 : 0
         }
 
+        if let descriptor {
+            if descriptor.isType(value) { return 0 }
+            return descriptor.isKind(value) ? unverifiableDistance : nil
+        }
         return objectDistance(of: value, to: type)
     }
 
@@ -178,20 +235,21 @@ enum MTLTypeMatcher {
     ///   - value: The value, a collection or a single model object.
     ///   - elementType: The declared element type without package qualification, or `nil` for any element.
     ///   - acceptingSingleton: Whether a single model object may stand for a collection of itself.
+    ///   - descriptor: The resolved scalar type when bindings are present.
     /// - Returns: The distance, or `nil` if the value is neither a collection of conforming
     ///   elements nor an accepted model object conforming to the element type.
     private static func distance(
-        ofCollection value: any EcoreValue, elementType: String?, acceptingSingleton: Bool
+        ofCollection value: any EcoreValue, elementType: String?, acceptingSingleton: Bool, descriptor: AQLTypeDescriptor?
     ) -> Int? {
         guard let elements = AQLValues.elements(of: value) else {
             guard acceptingSingleton, value is any EObject,
                   let distance = distance(
-                    of: value, toSimpleType: elementType ?? MTLSyntax.anyType, acceptingSingleton: false)
+                    of: value, toSimpleType: elementType ?? MTLSyntax.anyType, acceptingSingleton: false, descriptor: descriptor)
             else { return nil }
             return singletonDistance + distance
         }
         guard let elementType else { return collectionDistance }
-        guard let distance = distance(ofElements: elements, to: elementType) else { return nil }
+        guard let distance = distance(ofElements: elements, to: elementType, descriptor: descriptor) else { return nil }
         return collectionDistance + min(distance, elementDistanceLimit)
     }
 
@@ -203,16 +261,19 @@ enum MTLTypeMatcher {
     /// - Parameters:
     ///   - elements: The elements of the collection.
     ///   - elementType: The element type without package qualification.
+    ///   - descriptor: The resolved scalar type when bindings are present.
     /// - Returns: The score of the least specific element, zero if there are no elements,
     ///   or `nil` if an element does not conform.
-    private static func distance(ofElements elements: [any EcoreValue], to elementType: String) -> Int? {
-        if elementType == MTLSyntax.anyType { return elements.isEmpty ? 0 : unspecificDistance }
+    private static func distance(
+        ofElements elements: [any EcoreValue], to elementType: String, descriptor: AQLTypeDescriptor?
+    ) -> Int? {
+        if elementType == MTLSyntax.anyType && descriptor?.classifierID == nil { return elements.isEmpty ? 0 : unspecificDistance }
         var greatest = 0
         var scoredMetaclasses: Set<EUUID> = []
         for element in elements {
             let metaclass = (element as? DynamicEObject)?.eClass.id
             if let metaclass, scoredMetaclasses.contains(metaclass) { continue }
-            guard let distance = distance(of: element, toSimpleType: elementType, acceptingSingleton: false) else {
+            guard let distance = distance(of: element, toSimpleType: elementType, acceptingSingleton: false, descriptor: descriptor) else {
                 return nil
             }
             if let metaclass { scoredMetaclasses.insert(metaclass) }
@@ -253,6 +314,27 @@ enum MTLTypeMatcher {
               let head = collectionHead(of: simpleName(of: declaredType)),
               MTLSyntax.collectionTypeNames.contains(head) else { return value }
         return AQLValues.collection(AQLValues.coerceToCollection(value))
+    }
+
+    /// Binds a checked argument, keeping classes named like collections as single objects.
+    ///
+    /// - Parameters:
+    ///   - value: The conforming argument.
+    ///   - declaredType: The full declaration including its package path.
+    ///   - collectionParameters: How to bind collections and singleton arguments.
+    ///   - bindings: The package bindings used to check the argument.
+    /// - Returns: The bound value of the parameter or variable.
+    /// - Throws: A type error for an unresolved qualified name.
+    static func boundValue(
+        of value: (any EcoreValue)?, to declaredType: String,
+        collectionParameters: MTLCollectionParameters, bindings: AQLTypeBindings?
+    ) throws -> (any EcoreValue)? {
+        if let bindings, declaredType.contains(MTLSyntax.qualifiedNameSeparator), !declaredType.contains("("),
+           MTLSyntax.collectionTypeNames.contains(simpleName(of: declaredType)),
+           try bindings.resolve(declaredType).classifierID != nil {
+            return value
+        }
+        return boundValue(of: value, to: declaredType, collectionParameters: collectionParameters)
     }
 
     /// The name of the type of a value, as a template would declare it.

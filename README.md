@@ -83,6 +83,20 @@ print(files["stdout"] ?? "")   // the main output is stored under "stdout"
 
 Templates that write `[file (...)]` blocks add one entry per file to the dictionary. To write files to disk, use `MTLFileSystemStrategy(basePath:)` instead. Pass `options: .legacy` to keep the behaviour of version 0.6.
 
+## Checking names across packages
+
+To distinguish classes with the same name, give the generator the packages
+that defined the model objects. For example, with `import AQL` in the host:
+
+```swift
+generator.typeBindings = AQLTypeBindings(aliases: ["base": basePackage, "app": applicationPackage])
+```
+
+A parameter declared as `base::Node` accepts an `app::Leaf` whose class
+inherits from that Node. A separate `app::Node` does not match by spelling
+alone. Unqualified class names must be unique. If no bindings are supplied,
+the generator keeps the usual simple-name matching.
+
 ## Documentation
 
 The documentation is published at <https://mipalgu.github.io/swift-mtl/>.

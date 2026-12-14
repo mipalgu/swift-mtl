@@ -226,6 +226,40 @@ type of a `let` variable. With ``MTLCollectionParameters/exact``, as in version 
 collection value of the expression language matches any collection type for 1, whatever
 its elements, and arguments are passed as they are.
 
+### Package-qualified types
+
+Assign ``MTLGenerator/typeBindings`` before generating text to check names
+in the packages used to create the model. A host that works directly with
+an execution context can set ``MTLExecutionContext/typeBindings``. The same
+bindings apply to AQL expressions and to query helpers exposed by a generator.
+
+```swift
+import AQL
+import MTL
+
+generator.typeBindings = AQLTypeBindings(aliases: [
+    "base": basePackage,
+    "app": applicationPackage,
+])
+```
+
+For example, suppose both packages declare a class called `Node`, and
+`app::Leaf` inherits from `base::Node`. The first template below accepts a
+Leaf, and the second accepts an unrelated Node declared by the app.
+
+```mtl
+[template describe(n : base::Node)]base[/template]
+[template describe(n : app::Node)]app[/template]
+```
+
+An unknown package, a missing classifier or an ambiguous unqualified name
+causes a type error when its declaration is matched. This also applies to
+the element type of an empty collection. Main templates, nested calls,
+macros, queries, query results, typed iterators and checked `let` declarations
+share the same bindings. Collection matching and `let` mismatch handling
+still follow the generator options. Leaving the bindings unset preserves
+simple-name matching and selects the main template by argument count.
+
 ### Extends and overriding
 
 A module that `extends` another inherits its public and protected templates and queries.

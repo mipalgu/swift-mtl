@@ -404,6 +404,7 @@ public struct MTLForStatement: MTLStatement {
             items = []
         }
 
+        if items.isEmpty { try context.checkType(of: nil, against: binding.variable.type) }
         if !items.isEmpty, let before = before,
            let beforeValue = try await before.evaluate(in: context) {
             await context.write("\(beforeValue)")
@@ -412,6 +413,8 @@ public struct MTLForStatement: MTLStatement {
         // Execute body for each item
         for (index, item) in items.enumerated() {
             try await context.checkpoint()
+
+            try context.checkType(of: item, against: binding.variable.type)
 
             // Push scope and bind loop variable and the one-based counter
             context.pushScope()
@@ -621,9 +624,9 @@ public struct MTLLetStatement: MTLStatement {
                 continue
             }
             let collectionParameters = options.collectionParameters
-            if let value,
-               MTLTypeMatcher.distance(
-                of: value, to: variable.type, collectionParameters: collectionParameters) == nil {
+            if try MTLTypeMatcher.distance(
+                of: value, to: variable.type, collectionParameters: collectionParameters, bindings: context.typeBindings
+            ) == nil, let value {
                 let mismatch = "Variable '\(variable.name)' of type \(variable.type) cannot hold a value of type "
                     + MTLTypeMatcher.typeName(of: value)
                 switch options.letTypeMismatches {
@@ -636,8 +639,8 @@ public struct MTLLetStatement: MTLStatement {
             }
             context.setVariable(
                 variable.name,
-                value: MTLTypeMatcher.boundValue(
-                    of: value, to: variable.type, collectionParameters: collectionParameters))
+                value: try MTLTypeMatcher.boundValue(
+                    of: value, to: variable.type, collectionParameters: collectionParameters, bindings: context.typeBindings))
         }
 
         // Execute body
@@ -934,7 +937,7 @@ public struct MTLMacroInvocation: MTLStatement {
         argumentValues = await context.resolvedArguments(argumentValues)
 
         // Look up the macro in this module, the modules it extends, and its imports
-        guard let (macro, owner) = context.macro(named: macroName, for: argumentValues) else {
+        guard let (macro, owner) = try context.macro(named: macroName, for: argumentValues) else {
             throw MTLExecutionError.macroNotFound(
                 "Macro '\(macroName)' not found in module '\(context.module.name)'")
         }

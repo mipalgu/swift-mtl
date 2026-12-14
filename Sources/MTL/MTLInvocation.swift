@@ -172,17 +172,18 @@ extension MTLExecutionContext {
     ///   - candidates: The callables of the right name and arity.
     ///   - arguments: The evaluated arguments.
     /// - Returns: The callable with the smallest total type distance, preferring the most derived module on a tie; `nil` if none accepts the arguments.
+    /// - Throws: A type error for an unresolved parameter type.
     func bestCallable(
         among candidates: [MTLCallable],
         for arguments: [(any EcoreValue)?]
-    ) -> MTLCallable? {
+    ) throws -> MTLCallable? {
         var best: (callable: MTLCallable, distance: Int)?
         for candidate in candidates {
             var total = 0
             var applicable = true
             for (value, type) in zip(arguments, candidate.parameterTypes) {
-                guard let distance = MTLTypeMatcher.distance(
-                    of: value, to: type, collectionParameters: options.collectionParameters)
+                guard let distance = try MTLTypeMatcher.distance(
+                    of: value, to: type, collectionParameters: options.collectionParameters, bindings: typeBindings)
                 else {
                     applicable = false
                     break
@@ -205,14 +206,18 @@ extension MTLExecutionContext {
     ///   - name: The macro name.
     ///   - arguments: The evaluated arguments.
     /// - Returns: The macro and its declaring module, or `nil` if there is none.
-    func macro(named name: String, for arguments: [(any EcoreValue)?]) -> (macro: MTLMacro, owner: MTLModule)? {
+    /// - Throws: A type error for an invalid declaration or incompatible arguments with bindings.
+    func macro(named name: String, for arguments: [(any EcoreValue)?]) throws -> (macro: MTLMacro, owner: MTLModule)? {
         let macros = callables(named: name, arity: nil).filter {
             if case .macro = $0.element { return true }
             return false
         }
         let matching = macros.filter { $0.parameterTypes.count == arguments.count }
-        if let chosen = bestCallable(among: matching, for: arguments), case .macro(let macro) = chosen.element {
+        if let chosen = try bestCallable(among: matching, for: arguments), case .macro(let macro) = chosen.element {
             return (macro, chosen.owner)
+        }
+        if typeBindings != nil && !matching.isEmpty {
+            throw MTLExecutionError.typeError("No matching macro '\(name)'")
         }
         guard let other = macros.first, case .macro(let macro) = other.element else { return nil }
         return (macro, other.owner)
@@ -241,7 +246,7 @@ extension MTLExecutionContext {
         }
         values = await resolvedArguments(values)
 
-        if let chosen = bestCallable(among: candidates, for: values) {
+        if let chosen = try bestCallable(among: candidates, for: values) {
             return try await invoke(chosen, arguments: values)
         }
 
@@ -345,7 +350,7 @@ extension MTLExecutionContext {
         var producesText = true
         for element in elements {
             let arguments = [element] + rest
-            guard let chosen = bestCallable(among: candidates, for: arguments) else {
+            guard let chosen = try bestCallable(among: candidates, for: arguments) else {
                 throw MTLExecutionError.invalidOperation(
                     "No template, query, or macro '\(name)' accepts an element of the receiver collection")
             }
@@ -378,6 +383,21 @@ extension MTLExecutionContext {
         }
     }
 
+    /// Checks one declaration against the active package bindings, if supplied.
+    ///
+    /// - Parameters:
+    ///   - value: A parameter, loop item or query result.
+    ///   - type: The full name of the declared type.
+    /// - Throws: A type error for an invalid declaration or a nonconforming value.
+    func checkType(of value: (any EcoreValue)?, against type: String) throws {
+        guard let typeBindings else { return }
+        guard try MTLTypeMatcher.distance(
+            of: value, to: type, collectionParameters: options.collectionParameters, bindings: typeBindings
+        ) != nil else {
+            throw MTLExecutionError.typeError("Value does not conform to '\(type)'")
+        }
+    }
+
     /// Binds the parameters of an element and the implicit `self` variable.
     ///
     /// With ``MTLCollectionParameters/conforming``, a parameter of a collection type holds its
@@ -387,10 +407,12 @@ extension MTLExecutionContext {
     /// - Parameters:
     ///   - parameters: The declared parameters.
     ///   - arguments: The evaluated arguments, one per parameter.
-    func bindParameters(_ parameters: [MTLVariable], to arguments: [(any EcoreValue)?]) {
-        let values = zip(parameters, arguments).map { parameter, argument in
-            MTLTypeMatcher.boundValue(
-                of: argument, to: parameter.type, collectionParameters: options.collectionParameters)
+    /// - Throws: A type error if a checked parameter does not accept its argument.
+    func bindParameters(_ parameters: [MTLVariable], to arguments: [(any EcoreValue)?]) throws {
+        let values = try zip(parameters, arguments).map { parameter, argument in
+            try checkType(of: argument, against: parameter.type)
+            return try MTLTypeMatcher.boundValue(
+                of: argument, to: parameter.type, collectionParameters: options.collectionParameters, bindings: typeBindings)
         }
         for (parameter, value) in zip(parameters, values) {
             setVariable(parameter.name, value: value)
@@ -435,7 +457,7 @@ extension MTLExecutionContext {
             popScope()
             moduleStack.removeLast()
         }
-        bindParameters(template.parameters, to: arguments)
+        try bindParameters(template.parameters, to: arguments)
 
         if let guardExpression = template.guard {
             let guardResult = try await evaluateExpression(guardExpression)
@@ -509,8 +531,10 @@ extension MTLExecutionContext {
             popScope()
             moduleStack.removeLast()
         }
-        bindParameters(query.parameters, to: arguments)
-        return try await evaluateExpression(query.body)
+        try bindParameters(query.parameters, to: arguments)
+        let result = try await evaluateExpression(query.body)
+        try checkType(of: result, against: query.returnType)
+        return result
     }
 
     /// Expands a macro, optionally capturing the text it generates.
@@ -548,7 +572,7 @@ extension MTLExecutionContext {
             popScope()
             moduleStack.removeLast()
         }
-        bindParameters(macro.parameters, to: arguments)
+        try bindParameters(macro.parameters, to: arguments)
         if let bodyParameter = macro.bodyParameter, let bodyText = bodyText {
             setVariable(bodyParameter, value: bodyText)
         }

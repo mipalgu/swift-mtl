@@ -95,6 +95,15 @@ public final class MTLExecutionContext: Sendable {
     /// The AQL execution context for expression evaluation.
     let aqlContext: AQLExecutionContext
 
+    /// The package bindings shared by MTL declarations and their AQL expressions.
+    ///
+    /// Supply the packages that define the model objects. With no bindings,
+    /// dispatch continues to compare the simple names of model classes.
+    public var typeBindings: AQLTypeBindings? {
+        get { aqlContext.typeBindings }
+        set { aqlContext.typeBindings = newValue }
+    }
+
     /// The modules whose elements are currently executing, innermost last.
     ///
     /// Invocations resolve names relative to the innermost module, so that a

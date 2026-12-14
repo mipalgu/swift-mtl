@@ -117,6 +117,16 @@ public final class MTLGenerator {
     /// The execution context managing generation state.
     private var executionContext: MTLExecutionContext
 
+    /// The packages used to resolve type names during generation.
+    ///
+    /// Assign AQL type bindings before generating text to distinguish classifiers
+    /// with the same name in different packages. The bindings also apply to
+    /// expressions and query helpers. The default is `nil` for simple-name matching.
+    public var typeBindings: AQLTypeBindings? {
+        get { executionContext.typeBindings }
+        set { executionContext.typeBindings = newValue }
+    }
+
     /// Statistics about the current/last generation run.
     public private(set) var statistics: MTLGenerationStatistics
 
@@ -368,11 +378,23 @@ public final class MTLGenerator {
                 await executionContext.registerModel(alias, resource: resource)
             }
 
-            // Find the main template (overloads are told apart by argument count)
+            // Package bindings allow overload selection at the entry point as well as nested calls.
             let owner = module.inheritanceChain.first { !$0.templates(named: mainTemplate).isEmpty }
             let candidates = owner?.templates(named: mainTemplate) ?? []
-            guard let template = candidates.first(where: { $0.parameters.count == arguments.count })
-                ?? candidates.first else {
+            let selected: MTLTemplate?
+            if typeBindings != nil, let owner {
+                let matching = candidates.filter { $0.parameters.count == arguments.count }.map {
+                    MTLCallable(element: .template($0), owner: owner, rank: 0)
+                }
+                guard let choice = try executionContext.bestCallable(among: matching, for: arguments),
+                    case .template(let template) = choice.element else {
+                    throw MTLExecutionError.typeError("No matching main template '\(mainTemplate)'")
+                }
+                selected = template
+            } else {
+                selected = candidates.first(where: { $0.parameters.count == arguments.count }) ?? candidates.first
+            }
+            guard let template = selected else {
                 throw MTLExecutionError.templateNotFound(
                     "Main template '\(mainTemplate)' not found in module '\(module.name)'"
                 )
@@ -567,14 +589,16 @@ public final class MTLGenerator {
 
         // Bind parameters
         for (parameter, argument) in zip(query.parameters, arguments) {
+            try executionContext.checkType(of: argument, against: parameter.type)
             executionContext.setVariable(
                 parameter.name,
-                value: MTLTypeMatcher.boundValue(
-                    of: argument, to: parameter.type, collectionParameters: options.collectionParameters))
+                value: try MTLTypeMatcher.boundValue(
+                    of: argument, to: parameter.type, collectionParameters: options.collectionParameters, bindings: typeBindings))
         }
 
         // Evaluate query body
         let result = try await executionContext.evaluateExpression(query.body)
+        try executionContext.checkType(of: result, against: query.returnType)
 
         if debug {
             let resultDesc = result.map { String(describing: $0) } ?? "nil"

@@ -38,6 +38,11 @@ public struct MTLQueryHelper: Sendable {
     /// ``MTLOptions/collectionParameters`` would.
     public let collectionParameters: MTLCollectionParameters
 
+    /// The current bindings of the generator that will run this helper.
+    ///
+    /// A host-defined helper has no generator and uses simple names.
+    fileprivate var bindings: (@MainActor @Sendable () -> AQLTypeBindings?)?
+
     /// Runs the query.
     ///
     /// The closure takes the receiver followed by the remaining arguments, and throws
@@ -166,7 +171,7 @@ public enum MTLQueryHelpers {
             queries += allQueries(of: imported).filter { $0.visibility == .public }
         }
         return queries.map { query in
-            MTLQueryHelper(
+            var helper = MTLQueryHelper(
                 name: query.name,
                 parameterTypes: query.parameters.map(\.type),
                 returnType: query.returnType,
@@ -174,6 +179,8 @@ public enum MTLQueryHelpers {
             ) { arguments in
                 try await runner.executeQuery(query, arguments: arguments)
             }
+            helper.bindings = { runner.typeBindings }
+            return helper
         }
     }
 
@@ -208,8 +215,8 @@ public enum MTLQueryHelpers {
             var total = 0
             var fits = true
             for (argument, type) in zip(arguments, helper.parameterTypes) {
-                guard let distance = MTLTypeMatcher.distance(
-                    of: argument, to: type, collectionParameters: helper.collectionParameters)
+                guard let distance = try MTLTypeMatcher.distance(
+                    of: argument, to: type, collectionParameters: helper.collectionParameters, bindings: helper.bindings?())
                 else {
                     fits = false
                     break
