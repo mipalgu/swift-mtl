@@ -174,6 +174,14 @@ public struct MTLModule: Sendable, Equatable, Hashable {
     /// and opener placement, unless the generator options supply their own layout.
     public let layoutConfiguration: MTLLayoutConfiguration?
 
+    /// The header URIs bound through an accepted namespace URI, with that namespace URI.
+    ///
+    /// Each entry maps a metamodel URI of the module header to the `nsURI` of
+    /// the package that satisfies it, for header URIs that
+    /// ``binding(to:accepting:)`` bound to a package whose `nsURI` differs from
+    /// the header URI.
+    private var acceptedNamespaceURIs: [String: String] = [:]
+
     // MARK: - Initialisation
 
     /// Creates a new MTL module with the specified configuration.
@@ -257,9 +265,16 @@ public struct MTLModule: Sendable, Equatable, Hashable {
 
     /// The metamodel URIs of the module header that no bound package satisfies.
     ///
-    /// Before ``binding(to:)`` is called this lists every URI of the header.
+    /// Before ``binding(to:)`` or ``binding(to:accepting:)`` is called this
+    /// lists every URI of the header. A URI counts as bound if a package in
+    /// ``metamodels`` carries it as its `nsURI`, or if
+    /// ``binding(to:accepting:)`` bound it to a package in ``metamodels``
+    /// under an accepted namespace URI.
     public var unboundMetamodelURIs: [String] {
-        metamodelURIs.filter { uri in !metamodels.values.contains { $0.nsURI == uri } }
+        metamodelURIs.filter { uri in
+            let accepted = acceptedNamespaceURIs[uri]
+            return !metamodels.values.contains { $0.nsURI == uri || $0.nsURI == accepted }
+        }
     }
 
     /// Returns a copy of the module with its metamodel URIs bound to registered packages.
@@ -272,17 +287,66 @@ public struct MTLModule: Sendable, Equatable, Hashable {
     /// - Parameter packages: The registered packages, for example those of the loaded models.
     /// - Returns: A module whose ``metamodels`` hold the packages that match the header.
     public func binding(to packages: [EPackage]) -> MTLModule {
+        binding(to: packages, accepting: { _ in [] })
+    }
+
+    /// Returns a copy of the module with its metamodel URIs bound to registered
+    /// packages, also under accepted namespace URIs.
+    ///
+    /// A metamodel may be known under more than one namespace URI, for example
+    /// when its namespace has moved and modules written against the earlier
+    /// namespace should keep working. For each URI of the module header, in
+    /// header order, the candidate namespace URIs are the header URI itself,
+    /// followed by the URIs that `acceptedURIs` returns for it, in their order
+    /// and without repetitions. The given packages and their subpackages are
+    /// searched for each candidate in turn, each package before its
+    /// subpackages, and the first package whose `nsURI` equals the candidate is
+    /// added to ``metamodels`` under the package name. The first match ends the
+    /// search for that header URI, so an exactly matching package always wins
+    /// over one that carries an accepted namespace URI.
+    ///
+    /// A header URI bound through an accepted namespace URI is not listed in
+    /// ``unboundMetamodelURIs``, also in copies made by
+    /// ``linking(imports:extending:)``, ``located(at:)`` and further bindings.
+    /// URIs without a matching package stay listed there. With a function that
+    /// returns no URIs, this method behaves exactly like ``binding(to:)``.
+    ///
+    /// ```swift
+    /// let bound = module.binding(to: [package]) { uri in
+    ///     uri == "http://example.org/earlier/shop" ? ["http://example.org/current/shop"] : []
+    /// }
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - packages: The registered packages, for example those of the loaded models.
+    ///   - acceptedURIs: A function that returns, for a metamodel URI of the
+    ///     module header, the further namespace URIs under which a package also
+    ///     satisfies it, in order of preference.
+    /// - Returns: A module whose ``metamodels`` hold the packages that match the header,
+    ///   directly or under an accepted namespace URI.
+    public func binding(
+        to packages: [EPackage],
+        accepting acceptedURIs: (String) -> [String]
+    ) -> MTLModule {
         func flattened(_ package: EPackage) -> [EPackage] {
             [package] + package.eSubpackages.flatMap(flattened)
         }
         let candidates = packages.flatMap(flattened)
         var bound = metamodels
+        var accepted = acceptedNamespaceURIs
         for uri in metamodelURIs {
-            if let package = candidates.first(where: { $0.nsURI == uri }) {
+            var tried = Set<String>()
+            let namespaces = ([uri] + acceptedURIs(uri)).filter { tried.insert($0).inserted }
+            for namespace in namespaces {
+                guard let package = candidates.first(where: { $0.nsURI == namespace }) else { continue }
                 bound[package.name] = package
+                accepted[uri] = namespace == uri ? nil : namespace
+                break
             }
         }
-        return rebuilt(location: location, imports: importedModules, extending: extendedModule, metamodels: bound)
+        return rebuilt(
+            location: location, imports: importedModules, extending: extendedModule,
+            metamodels: bound, acceptedNamespaceURIs: accepted)
     }
 
     /// Returns a copy of the module that records where it was loaded from.
@@ -298,9 +362,10 @@ public struct MTLModule: Sendable, Equatable, Hashable {
         location: URL?,
         imports: [MTLModule],
         extending extendedModule: MTLModule?,
-        metamodels: OrderedDictionary<String, EPackage>? = nil
+        metamodels: OrderedDictionary<String, EPackage>? = nil,
+        acceptedNamespaceURIs: [String: String]? = nil
     ) -> MTLModule {
-        MTLModule(
+        var module = MTLModule(
             name: name,
             metamodels: metamodels ?? self.metamodels,
             extends: extends,
@@ -319,6 +384,8 @@ public struct MTLModule: Sendable, Equatable, Hashable {
             layoutConfiguration: layoutConfiguration,
             origin: origin
         )
+        module.acceptedNamespaceURIs = acceptedNamespaceURIs ?? self.acceptedNamespaceURIs
+        return module
     }
 
     /// Returns every template of the given name declared in this module.
@@ -353,7 +420,8 @@ public struct MTLModule: Sendable, Equatable, Hashable {
     /// Compares two MTL modules for equality.
     ///
     /// Two modules are equal if they have the same name, metamodels, extends relationship,
-    /// imports, templates, queries, macros, and encoding.
+    /// imports, templates, queries, macros, and encoding, and if the same header URIs
+    /// are bound through the same accepted namespace URIs.
     ///
     /// - Parameters:
     ///   - lhs: The left-hand side module
@@ -375,6 +443,7 @@ public struct MTLModule: Sendable, Equatable, Hashable {
             && lhs.extendedModule == rhs.extendedModule
             && lhs.mergeConfiguration == rhs.mergeConfiguration
             && lhs.layoutConfiguration == rhs.layoutConfiguration
+            && lhs.acceptedNamespaceURIs == rhs.acceptedNamespaceURIs
     }
 
     // MARK: - Hashable
@@ -410,6 +479,7 @@ public struct MTLModule: Sendable, Equatable, Hashable {
         hasher.combine(extendedModule)
         hasher.combine(mergeConfiguration)
         hasher.combine(layoutConfiguration)
+        hasher.combine(acceptedNamespaceURIs)
 
         // Hash template values
         for (key, template) in templates.sorted(by: { $0.key < $1.key }) {

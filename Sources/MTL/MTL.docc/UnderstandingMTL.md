@@ -18,7 +18,9 @@ lists at least one metamodel namespace URI:
 
 The trailing `/` is optional. The URIs are kept in ``MTLModule/metamodelURIs``, bound to
 `EPackage` values with ``MTLModule/binding(to:)``, and the ones without a package are
-listed in ``MTLModule/unboundMetamodelURIs``. A `[comment encoding = UTF-8 /]` before or
+listed in ``MTLModule/unboundMetamodelURIs``. If a metamodel is also known under other
+namespace URIs, ``MTLModule/binding(to:accepting:)`` binds a header URI to a package that
+carries one of them, preferring an exact match. A `[comment encoding = UTF-8 /]` before or
 after the header sets ``MTLModule/encoding``.
 
 A module contains templates, queries, macros and imports. Imports (`[import a::b/]`) may

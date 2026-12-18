@@ -53,6 +53,8 @@ The parsed ``MTLModule`` exposes its ``MTLModule/templates``, ``MTLModule/querie
 ``MTLModule/macros`` and ``MTLModule/metamodelURIs``. Use
 ``MTLModule/binding(to:)`` to bind the declared URIs to loaded `EPackage` values, and
 ``MTLModule/unboundMetamodelURIs`` to see which ones are still unbound.
+``MTLModule/binding(to:accepting:)`` also binds a URI to a package that carries an
+accepted alternative namespace URI.
 
 ### Generate in memory
 
